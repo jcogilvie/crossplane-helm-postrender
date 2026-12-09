@@ -18,12 +18,20 @@ package render
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
 
 	pkgv1 "github.com/crossplane/crossplane/apis/v2/pkg/v1"
 
@@ -285,5 +293,191 @@ func TestEnsureNetworkRejectsInvalidNames(t *testing.T) {
 func TestEnsureNetworkAcceptsEmpty(t *testing.T) {
 	if err := ensureNetwork(context.Background(), ""); err != nil {
 		t.Errorf("ensureNetwork(\"\"): unexpected error: %v", err)
+	}
+}
+
+// A Conflict means a concurrent render is mid-way through creating a container
+// this one wants to reuse, so it is retried until that render finishes. Anything
+// else is a real failure and is returned at once.
+func TestStartRuntimesConverging(t *testing.T) {
+	conflict := errors.Wrap(cerrdefs.ErrConflict, "container name already in use")
+	other := errors.New("cannot pull image")
+
+	named := []pkgv1.Function{fn("function-a", "", map[string]string{annotationContainerName: "function-a-render"})}
+	unnamed := []pkgv1.Function{fn("function-a", "", nil)}
+	// A non-Docker runtime starts no container, so it needs no name for retrying
+	// to be safe.
+	mixedRuntimes := append([]pkgv1.Function{
+		fn("function-dev", "", map[string]string{render.AnnotationKeyRuntime: string(render.AnnotationValueRuntimeDevelopment)}),
+	}, named...)
+
+	tests := map[string]struct {
+		fns       []pkgv1.Function
+		errs      []error // returned by successive starts; nil once exhausted
+		timeout   time.Duration
+		wantCalls int
+		wantErr   error
+		wantMsg   string
+	}{
+		"SucceedsFirstTime": {
+			fns:       named,
+			wantCalls: 1,
+		},
+		"ConflictClearsAndConverges": {
+			fns:       named,
+			errs:      []error{conflict, conflict},
+			wantCalls: 3,
+		},
+		"OtherErrorIsNotRetried": {
+			fns:       named,
+			errs:      []error{other},
+			wantCalls: 1,
+			wantErr:   other,
+		},
+		"OtherErrorWhileRetryingStops": {
+			fns:       named,
+			errs:      []error{conflict, other},
+			wantCalls: 2,
+			wantErr:   other,
+		},
+		"UnnamedContainerIsNotRetried": {
+			fns:       unnamed,
+			errs:      []error{conflict},
+			wantCalls: 1,
+			wantErr:   cerrdefs.ErrConflict,
+		},
+		"NonDockerRuntimeNeedsNoName": {
+			fns:       mixedRuntimes,
+			errs:      []error{conflict},
+			wantCalls: 2,
+		},
+		"ConflictThatNeverClearsReportsTheConflict": {
+			fns:     named,
+			errs:    []error{conflict, conflict, conflict, conflict, conflict, conflict, conflict, conflict},
+			timeout: 600 * time.Millisecond,
+			wantErr: cerrdefs.ErrConflict,
+			wantMsg: "still in use after retrying",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			if tt.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tt.timeout)
+				defer cancel()
+			}
+
+			calls := 0
+			start := func(_ context.Context, _ []pkgv1.Function) (*render.FunctionAddresses, error) {
+				calls++
+				if calls <= len(tt.errs) {
+					return nil, tt.errs[calls-1]
+				}
+				return nil, nil
+			}
+
+			_, err := startRuntimesConverging(ctx, logging.NewNopLogger(), start, tt.fns)
+
+			if tt.wantErr == nil && err != nil {
+				t.Fatalf("startRuntimesConverging(...): unexpected error: %v", err)
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("startRuntimesConverging(...): error = %v, want one wrapping %v", err, tt.wantErr)
+			}
+			if tt.wantMsg != "" && !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Errorf("startRuntimesConverging(...): error = %q, want it to contain %q", err, tt.wantMsg)
+			}
+			if tt.wantCalls > 0 && calls != tt.wantCalls {
+				t.Errorf("startRuntimesConverging(...): start called %d times, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// Concurrent renders that reuse the same Function container must all converge on
+// it. Reproduces the cold-start race for real: the Docker daemon reserves a
+// container name before the container becomes visible to inspect, so renders
+// arriving while a peer's create is in flight see "not found", try to create, and
+// hit "Conflict: name already in use".
+//
+// Needs a Docker daemon and pulls a Function image on first run, so it is skipped
+// under -short and when no daemon is reachable.
+func TestConcurrentReuseConvergesOnOneContainer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Docker; skipped under -short")
+	}
+	if err := exec.CommandContext(t.Context(), "docker", "info").Run(); err != nil {
+		t.Skipf("needs a reachable Docker daemon: %v", err)
+	}
+
+	// Unique names so this cannot collide with real reused containers, or with a
+	// concurrent run of this test.
+	id := fmt.Sprintf("%d", time.Now().UnixNano())
+	network := "crossplane-postrender-test-" + id
+	container := "function-auto-ready-race-test-" + id
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+
+	if err := ensureNetwork(ctx, network); err != nil {
+		t.Fatalf("ensureNetwork(%q): %v", network, err)
+	}
+	t.Cleanup(func() {
+		// Background, not t.Context(): that is already cancelled during cleanup.
+		_ = exec.CommandContext(context.Background(), "docker", "rm", "-f", container).Run()
+		_ = exec.CommandContext(context.Background(), "docker", "network", "rm", network).Run()
+	})
+
+	// The image the CI failure hit. Pulled up front so the race is between creates,
+	// which is where it happens, rather than smeared out over a pull.
+	const image = "xpkg.crossplane.io/crossplane-contrib/function-auto-ready:v0.7.0"
+	if out, err := exec.CommandContext(ctx, "docker", "pull", image).CombinedOutput(); err != nil {
+		t.Fatalf("docker pull %s: %v: %s", image, err, out)
+	}
+
+	fns := func() []pkgv1.Function {
+		return []pkgv1.Function{fn("function-auto-ready", image, map[string]string{
+			annotationContainerName:                       container,
+			annotationCleanup:                             cleanupOrphan,
+			"render.crossplane.io/runtime-docker-network": network,
+		})}
+	}
+
+	// The production starter, exactly as NewRenderer wires it.
+	start := NewRenderer(Options{}).(*engineRenderer).startRuntimes
+
+	const renders = 8
+	var (
+		wg    sync.WaitGroup
+		ready = make(chan struct{})
+		errs  = make([]error, renders)
+		addrs = make([]map[string]string, renders)
+	)
+	for i := range renders {
+		wg.Go(func() {
+			<-ready // release every render at once to maximise overlap
+			a, err := startRuntimesConverging(ctx, logging.NewNopLogger(), start, fns())
+			errs[i] = err
+			if a != nil {
+				addrs[i] = a.Addresses()
+			}
+		})
+	}
+	close(ready)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("render %d: %v", i, err)
+		}
+	}
+	for i := 1; i < renders; i++ {
+		if errs[i] == nil && errs[0] == nil {
+			if diff := cmp.Diff(addrs[0], addrs[i]); diff != "" {
+				t.Errorf("render %d reached a different container than render 0 (-want +got):\n%s", i, diff)
+			}
+		}
 	}
 }

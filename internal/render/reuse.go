@@ -21,8 +21,13 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
 
 	pkgv1 "github.com/crossplane/crossplane/apis/v2/pkg/v1"
 
@@ -62,6 +67,88 @@ var nonDNSChars = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
 // validNetworkName is what Docker accepts for a network name. Checked before the
 // name reaches a subprocess.
 var validNetworkName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+// How often, and for how long, to retry starting function runtimes while a
+// concurrent render holds a container name. The window being waited out is a
+// peer's container create, which is normally milliseconds but stretched to
+// seconds in CI with several suites creating containers at once. The timeout
+// only bites if the conflict never clears, e.g. a container stuck mid-removal.
+const (
+	conflictRetryInterval = 250 * time.Millisecond
+	conflictRetryTimeout  = 60 * time.Second
+)
+
+// startRuntimesConverging starts function runtimes, retrying while another
+// process is mid-way through creating a container this render wants to reuse.
+//
+// The crossplane CLI's find-or-create is not atomic. It inspects the container
+// by name, and creates it if that reports not-found. The Docker daemon reserves
+// a name at the very start of a create but only makes the container visible to
+// inspect at the very end, so while a peer's create is in flight, inspect says
+// "no such container" and create says "Conflict: name already in use". Every
+// process that starts in that window fails, which is what a cold cache under
+// parallel suites (helm-unittest --parallel) hits. Retrying converges: once the
+// peer's create completes, the next find returns its container, and starting an
+// already-running container is a no-op.
+//
+// Only a Conflict is retried. Retrying is skipped when any Docker Function has no
+// container name, because the CLI discards the runtimes it already started when
+// a later one fails, so each retry would leak another unnamed container. A
+// Conflict needs a name to happen at all, so this only gives up retrying for
+// renders mixing named and unnamed containers.
+func startRuntimesConverging(ctx context.Context, log logging.Logger,
+	start func(context.Context, []pkgv1.Function) (*render.FunctionAddresses, error),
+	fns []pkgv1.Function,
+) (*render.FunctionAddresses, error) {
+	addrs, err := start(ctx, fns)
+	if err == nil || !cerrdefs.IsConflict(err) || !allContainersNamed(fns) {
+		return addrs, err
+	}
+
+	// The last Conflict is what gets reported if the retries run out, since it
+	// names the container that never came free; the poll's own timeout error
+	// would say nothing about why.
+	last := err
+	perr := wait.PollUntilContextTimeout(ctx, conflictRetryInterval, conflictRetryTimeout, false,
+		func(ctx context.Context) (bool, error) {
+			log.Debug("Function container is being created by a concurrent render, retrying", "error", last)
+			addrs, err = start(ctx, fns)
+			switch {
+			case err == nil:
+				return true, nil
+			case cerrdefs.IsConflict(err):
+				last = err
+				return false, nil
+			default:
+				return false, err
+			}
+		})
+	if perr == nil {
+		return addrs, nil
+	}
+	if !wait.Interrupted(perr) {
+		return nil, perr
+	}
+	// Not "after N seconds": the caller's context may have ended the wait sooner.
+	return nil, errors.Wrap(last, "Function container name still in use after retrying")
+}
+
+// allContainersNamed reports whether every Function the Docker runtime will start
+// has a container name, so that retrying a start finds the containers a failed
+// attempt created instead of creating new ones.
+func allContainersNamed(fns []pkgv1.Function) bool {
+	for i := range fns {
+		anns := fns[i].GetAnnotations()
+		rt := render.RuntimeType(anns[render.AnnotationKeyRuntime])
+		if rt != "" && rt != render.AnnotationValueRuntimeDocker {
+			continue
+		}
+		if anns[annotationContainerName] == "" {
+			return false
+		}
+	}
+	return true
+}
 
 // ensureNetwork creates the Docker network if it does not already exist.
 //
