@@ -230,6 +230,23 @@ racing to create the same network, is exactly the scenario reuse exists for).
 Do not turn this back into a documented manual step; the entire point is that
 a user enabling `--reuse-containers` needs to do nothing else.
 
+### Why starting function runtimes retries on a name conflict
+
+The container itself has the same race, one level down. The crossplane CLI's
+find-or-create inspects the container by name and creates it on not-found, but
+the Docker daemon reserves a name at the start of a create and only makes the
+container visible to inspect once the create finishes. Every render that starts
+while a peer's create is in flight therefore sees "no such container", tries to
+create it, and gets `Conflict: name already in use`. Parallel suites on a cold
+machine hit this: no containers exist yet, so they all create at once.
+
+`startRuntimesConverging` (`internal/render/reuse.go`) retries the whole start
+on a Conflict, for up to a minute, until the peer's create finishes and the
+find returns its container. It only retries when every Docker Function has a
+container name: the CLI drops the runtimes it already started when a later one
+fails, so retrying with an unnamed container would leak a fresh one per attempt.
+Single renders never take this path; that does not make it dead code.
+
 ### Why the tool does not set `runtime-docker-network`
 
 `enableContainerReuse` sets the container-name and cleanup annotations but

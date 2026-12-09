@@ -145,7 +145,7 @@ func (e *engineRenderer) RenderAll(ctx context.Context, streams []*parse.Stream,
 		defer cleanup()
 	}
 
-	addrs, err := e.startRuntimes(ctx, fns)
+	addrs, err := startRuntimesConverging(ctx, e.o.Logger, e.startRuntimes, fns)
 	if err != nil {
 		return results, fillRemaining(errs, prepared, errors.Wrap(err, "cannot start function runtimes"))
 	}
